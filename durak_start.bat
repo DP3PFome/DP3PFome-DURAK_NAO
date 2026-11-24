@@ -1,0 +1,1 @@
+python .\durak_NAO.py
