@@ -17,6 +17,8 @@
 #
 # The same five commands (look, trump, attack, defend, round) can also be given with the
 # buttons in the window ("Control from the computer"). Touch and buttons work together.
+# The deck (36 or 52 cards) is chosen in the start window. The robot counts the cards
+# (his hand, the table, the discard, cards that were never seen) and shows it in the window.
 import json
 import os
 import Queue
@@ -30,10 +32,11 @@ from naoqi import ALProxy
 import math
 
 # default values shown in the start window (the user can change them there)
-IP = "192.168.253.15"       # check the current robot IP (press the chest button)
+IP = "192.168.253.19"       # check the current robot IP (press the chest button)
 PORT = 9561
 SPEED = 0.5
 
+THROW_IN_TRUMPS = False   
 # photos
 PHOTO_DIR = "visual/photos"
 PHOTO_RES = 3               # 3 = 1280x960
@@ -52,6 +55,7 @@ CARD_TIMEOUT = 60
 
 # looking and pointing (tune these on the real robot!)
 HEAD_PITCH = 0.45           # head tilt down when looking at the cards (rad, max ~0.51)
+TABLE_HEAD_PITCH = HEAD_PITCH   # head tilt when looking at the table (defend / throw in); 0.0 = straight
 POINT_X = 0.20              # pointing target, metres forward from the torso
 POINT_Z = -0.05             # metres up (+) / down (-) from the torso centre, ~ table height
 SPAN_Y = 0.30               # metres: width of the row of cards within the robot's reach
@@ -73,7 +77,7 @@ TOUCH = [
 LANG = "ru"
 
 STR = {
-    "title": {"ru": u"NAO играет в дурака", "en": u"NAO plays Durak"},
+    "title": {"ru": u"NAO plays Durak", "en": u"NAO plays Durak"},
     "lang_label": {"ru": u"Язык:", "en": u"Language:"},
     "conn_title": {"ru": u"Подключение к роботу NAO", "en": u"Connect to the NAO robot"},
     "conn_hint": {"ru": u"Нажмите кнопку на груди робота — он назовёт свой IP-адрес.",
@@ -94,8 +98,23 @@ STR = {
     "help_title": {"ru": u" Как управлять роботом (касайтесь его) ", "en": u" How to control the robot (touch it) "},
     "pc_title": {"ru": u" Управление с компьютера ", "en": u" Control from the computer "},
     "pc_pressed": {"ru": u"Команда с компьютера: %s", "en": u"Command from the computer: %s"},
-    "help_intro": {"ru": u"Команды можно давать касанием робота (таблица ниже) или кнопками выше. Сначала «Посмотреть» (робот увидит свои карты), потом «Козырь». Дальше — атака или защита.",
-                   "en": u"Give commands by touching the robot (table below) or with the buttons above. First \"Look\" (the robot sees its cards), then \"Trump\". After that - attack or defend."},
+    "n_taken": {"ru": u"Соперник взял", "en": u"Opponent took"},
+    "n_reset": {"ru": u"Сбросить счёт", "en": u"Reset counter"},
+    "deck_label": {"ru": u"Колода:", "en": u"Deck:"},
+    "deck_36": {"ru": u"36 карт", "en": u"36 cards"},
+    "deck_52": {"ru": u"52 карты", "en": u"52 cards"},
+    "count_title": {"ru": u" Счёт карт ", "en": u" Card counter "},
+    "count_deck": {"ru": u"Колода: %d карт", "en": u"Deck: %d cards"},
+    "count_hand": {"ru": u"У робота: %d", "en": u"Robot's hand: %d"},
+    "count_hand_cards": {"ru": u"Карты робота: %s", "en": u"Robot's cards: %s"},
+    "count_table": {"ru": u"На столе: %d", "en": u"On the table: %d"},
+    "count_discard": {"ru": u"Бито: %d", "en": u"Discarded: %d"},
+    "count_trump": {"ru": u"Козырь (внизу колоды): %s", "en": u"Trump card (deck bottom): %s"},
+    "count_opp": {"ru": u"Точно у соперника: %s", "en": u"Known in opponent's hand: %s"},
+    "count_unseen": {"ru": u"Не выходили (колода + рука соперника): %d",
+                     "en": u"Never seen (deck + opponent's hand): %d"},
+    "help_intro": {"ru": u"Команды можно давать касанием робота (таблица ниже) или кнопками выше. Сначала «Посмотреть» (робот увидит свои карты), потом «Козырь». Дальше — атака или защита. «Соперник взял» — если соперник не отбился и забрал карты (только кнопка в окне); нажимайте её вместо «Новый раунд».",
+                   "en": u"Give commands by touching the robot (table below) or with the buttons above. First \"Look\" (the robot sees its cards), then \"Trump\". After that - attack or defend. \"Opponent took\" - if the opponent could not beat and took the cards (window button only); press it instead of \"New round\"."},
     "w_head": {"ru": u"Голова", "en": u"Head"},
     "w_rfoot": {"ru": u"Правая стопа", "en": u"Right foot"},
     "w_rhand": {"ru": u"Правая рука", "en": u"Right hand"},
@@ -150,21 +169,44 @@ def tr(key):
     return STR[key][LANG]
 
 # ------------------------------------------------------------ durak rules ----
-# A card is a code like "10H", "KS", "AC". Deck of 36: 6 7 8 9 10 J Q K A.
-# full 52-card order, so that any deck works. For a real 36-card durak just
-# do not put 2, 3, 4, 5 on the table.
+# A card is a code like "10H", "KS", "AC". RANKS is the full 52-card order.
+# The deck (36: 6..A or 52: 2..A) is chosen in the start window, see set_deck().
 RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
 SUITS = {"C": "clubs", "D": "diamonds", "H": "hearts", "S": "spades"}
+SUIT_SYMBOLS = {"S": u"♠", "H": u"♥", "D": u"♦", "C": u"♣"}
 RANK_NAMES = {"J": "jack", "Q": "queen", "K": "king", "A": "ace"}
 CFG = [["MaxStepFrequency", SPEED]]
 
+DECK_SIZE = 36              # 36 or 52 (set in the start window)
+VALID_RANKS = RANKS[4:]     # ranks that exist in the chosen deck
+MAX_TABLE = 12              # at most 6 attacking + 6 defending cards on the table
+
+
+def set_deck(size):
+    """Choose the deck: 36 cards (6..A) or 52 cards (2..A)."""
+    global DECK_SIZE, VALID_RANKS
+    DECK_SIZE = size
+    VALID_RANKS = RANKS if size == 52 else RANKS[4:]
+
+
+def all_cards():
+    """Codes of all cards of the chosen deck."""
+    return [r + s for r in VALID_RANKS for s in ("S", "H", "D", "C")]
+
+
+def card_short(code):
+    """'10H' -> u'10♥'"""
+    rank, suit = parse(code)
+    return rank + SUIT_SYMBOLS[suit]
+
+
 def parse(code):
-    """'10h' -> ('10', 'H'); None if it is not a card of the 36-card deck."""
+    """'10h' -> ('10', 'H'); None if it is not a card of the chosen deck."""
     code = code.strip().upper()
     if len(code) < 2 or code[-1] not in SUITS:
         return None
     rank = code[:-1]
-    if rank not in RANKS:
+    if rank not in VALID_RANKS:
         return None
     return rank, code[-1]
 
@@ -186,12 +228,15 @@ def beats(defender, attacker):
         return RANKS.index(d_rank) > RANKS.index(a_rank)
     return d_suit == trump
 
-
 def choose_attack():
-    """Weakest card; if the table is not empty, only ranks already on the table."""
+    THROW_IN_TRUMPS = False
+    if len(unseen_cards())<=12:
+        THROW_IN_TRUMPS = True
     cards = list(hand)
-    if table_ranks:
+    if table_ranks:                                     # подкидываем
         cards = [c for c in cards if parse(c)[0] in table_ranks]
+        if not THROW_IN_TRUMPS:
+            cards = [c for c in cards if parse(c)[1] != trump]
     if not cards:
         return None
     return sorted(cards, key=strength)[0]
@@ -220,6 +265,64 @@ leds = None
 hand = {}               # card code -> (x, y) position on the last photo
 trump = None            # trump suit letter: C D H S
 table_ranks = []        # ranks of the cards on the table in this round
+
+# ---- card counting ----
+table_cards = set()     # cards seen on the table in this round (also the ones I played)
+discard = set()         # cards that left the game (beaten, "бито")
+opp_known = set()       # cards the opponent took from the table (he still holds them)
+trump_card = None       # the card under the deck (shown at the start), or None
+robot_took = False      # the robot could not beat and took the table in this round
+robot_defended = False  # the robot beat a card in this round (so the round ends in "бито")
+last_table = set()      # cards of the round that was closed automatically (to fix it if the opponent took them)
+trusted_table = set() 
+
+def end_round_table():
+    """The attack is over (nothing to add / table full): the table goes to the discard
+    and the round state is cleared. If it turns out that the opponent took the cards,
+    the button "Opponent took" moves them back (see round_command)."""
+    global last_table
+    last_table = set(table_cards)
+    discard.update(table_cards)
+    table_cards.clear()
+    del table_ranks[:]
+
+
+def sync_table_ranks():
+    table_ranks[:] = [parse(c)[0] for c in table_cards]
+
+
+def update_table(found):
+    """Photo taken: my cards keep their new positions. The table = cards the robot knows
+    for sure (trusted_table, they may be covered by other cards) + what the photo shows."""
+    for code in found:
+        if code in hand:
+            hand[code] = found[code]
+    seen = [c for c in found if c not in hand]
+    table_cards.clear()                     # ghosts from earlier photos disappear
+    table_cards.update(trusted_table)
+    table_cards.update(seen)
+    discard.difference_update(table_cards)
+    opp_known.difference_update(table_cards)
+    sync_table_ranks()
+    return seen
+
+
+def unseen_cards():
+    """Cards that were never seen: they are in the deck or in the opponent's hand."""
+    known = set(hand) | table_cards | discard | opp_known
+    if trump_card:
+        known.add(trump_card)
+    return [c for c in all_cards() if c not in known]
+
+
+def counting_info():
+    """Numbers for the window."""
+    order = lambda c: (parse(c)[1], RANKS.index(parse(c)[0]))
+    return {"deck": DECK_SIZE, "hand": len(hand), "table": len(table_cards),
+            "discard": len(discard), "trump_card": trump_card,
+            "hand_cards": sorted(hand, key=order),
+            "opp": sorted(opp_known, key=order),
+            "unseen": unseen_cards()}
 stop_flag = threading.Event()   # set = the game is over (chest button, window button or robot won)
 game_done = threading.Event()   # set = the game thread has finished and the robot is at rest
 ready = threading.Event()       # set = the robot is standing and waits for commands
@@ -435,8 +538,11 @@ def scan_cards():
 
 
 def scan_cards_def():
-    """Look down at the cards, take a photo, return {code: (x, y)}."""
+    """Look at the table (defend / throw in), take a photo, return {code: (x, y)}.
+    The head is tilted like in scan_cards(), otherwise the cards are cut off at the
+    bottom edge of the picture or not visible at all."""
     log("scanning")
+    motion.setAngles(["HeadYaw", "HeadPitch"], [0.0, TABLE_HEAD_PITCH], 0.2)
     time.sleep(1)
     try:
         path = take_photo()
@@ -463,96 +569,152 @@ def play_card(code):
     say("I play " + card_name(code))
     point_at_card(hand[code][0])
     del hand[code]
+    table_cards.add(code)                               # the human moves it onto the table
+    trusted_table.add(code)                             # robot knows it is on the table, even if covered
+    sync_table_ranks()
     if not hand:
         # not the end yet: the human may still deal new cards from the deck.
         # The end is decided in round_command().
         say("That was my last card")
 
-
 # --------------------------------------------------------------- commands ----
 def look_command():
-    
     found = scan_cards()
     hand.clear()
     hand.update(found)
+    for cards in (table_cards, discard, opp_known, trusted_table):   # a card in my hand is not anywhere else
+        cards.difference_update(hand)
+    sync_table_ranks()
     if not hand:
         say("I see no cards")
         return
-    say("I have %d cards" % len(hand))
-    for code in sorted(hand, key=strength):
-        if stop_flag.is_set():
-            return
-        say(card_name(code))
-
-
+    print("Hand: " + " ".join(sorted(hand)))              # only in the console
+    say("I have %d cards" % len(hand))                    # only the number is spoken
 
 def trump_command():
-    global trump
+    global trump, trump_card
     found = scan_cards()
     if not found:
         say("I see no card")
     elif len(found) > 1:
         say("Show me only one card")
     else:
-        trump = parse(list(found.keys())[0])[1]
+        trump_card = list(found.keys())[0]
+        trump = parse(trump_card)[1]
         say("Trump is " + SUITS[trump])
 
 
 def attack_command():
+    """First attack of the round: the weakest card. Next attacks (throwing in):
+    the robot looks at the table and plays only ranks that are already on it.
+    If the robot has just defended, its next attack means that the old round ended
+    in "бито" and the opponent dealt new cards: the robot closes that round (discard,
+    new hand) and attacks as in a new round."""
+    if robot_defended:
+        round_command()                                 # counts the discard, looks at the new hand
+        if stop_flag.is_set():                          # no cards left: the robot has won
+            return
     if not hand:
         say("Let me look at my cards first")
         return
+    if table_cards:                                     # not the first attack: look at the table
+        update_table(scan_cards_def())
+        if len(table_cards) >= MAX_TABLE:               # 6 attacking + 6 defending cards
+            say("The table is full")
+            end_round_table()                           # the attack is over
+            say("The round is over. Clear the table")
+            return
     code = choose_attack()
     if code is None:
         say("I have nothing to add")
+        if table_cards:
+            end_round_table()                           # the attack is over: the table is cleared
+            say("The round is over. Clear the table")
         return
-    table_ranks.append(parse(code)[0])
     play_card(code)
 
 
 def defend_command():
+    global robot_took, robot_defended
     if not hand or trump is None:
         say("I need my cards and the trump first")
         return
     found = scan_cards_def()
-    for code in found:                                  # human moved cards: new positions
-        if code in hand:
-            hand[code] = found[code]
-    attackers = [c for c in found if c not in hand]
-    if not attackers:
+    # the card to beat is the only card that is neither mine nor already known on the table
+    new = [c for c in found if c not in hand and c not in table_cards]
+    if not new:
         say("I do not see the card to beat")
         return
-    if len(attackers) > 1:
+    if len(new) > 1:
         say("Show me only one card to beat")
         return
-    attacker = attackers[0]
+    update_table(found)
+    attacker = new[0]
+    trusted_table.add(attacker)                         # robot's answer will cover it
     say("You attack with " + card_name(attacker))
     code = choose_defense(attacker)
     if code is None:
+        robot_took = True                               # the table goes to my hand
         say("I take the cards")
         return
-    table_ranks.append(parse(attacker)[0])
-    table_ranks.append(parse(code)[0])
+    robot_defended = True                               # the round will end in "бито"
     play_card(code)
 
 
-def round_command():
+def round_command(opp_took=False):
     """Round is over: human cleared the table (and dealt new cards if the deck is not empty).
-    NAO looks at its cards. No cards at all = NAO has won, the game ends."""
+    NAO looks at its cards. No cards at all = NAO has won, the game ends.
+    opp_took=True: the opponent could not beat and took the table (button in the window)."""
+    global robot_took, last_table, robot_defended
+    robot_defended = False
+    if robot_took:
+        pass                                            # the table cards are in my hand now
+    elif opp_took:
+        cards = set(table_cards) | last_table           # the round may be already closed automatically
+        discard.difference_update(cards)
+        opp_known.update(cards)                         # I know these cards: the opponent holds them
+    else:
+        discard.update(table_cards)                     # beaten: out of the game
+    robot_took = False
+    last_table = set()
+    table_cards.clear()
     del table_ranks[:]
     say("New round")
     found = scan_cards()
     hand.clear()
     hand.update(found)
+    discard.difference_update(hand)
+    opp_known.difference_update(hand)
     if not hand:
         say("I have no cards left. I win! Good game")
         stop_flag.set()
     else:
         say("I have %d cards" % len(hand))
+    trusted_table.clear()    
+
+
+def taken_command():
+    round_command(True)
+
+
+def reset_command():
+    """Forget everything that was counted (table, discard, opponent's cards).
+    My hand and the trump stay. Use it after tests or when the counter got wrong."""
+    global robot_took, last_table, robot_defended
+    table_cards.clear()
+    discard.clear()
+    opp_known.clear()
+    last_table = set()
+    robot_took = False
+    robot_defended = False
+    del table_ranks[:]
+    say("Counter reset")
+    trusted_table.clear()
 
 
 COMMANDS = {"look": look_command, "trump": trump_command, "attack": attack_command,
-            "defend": defend_command, "round": round_command}
+            "defend": defend_command, "round": round_command, "taken": taken_command,
+            "reset": reset_command}
 
 
 # ------------------------------------------------------------- game thread ----
@@ -666,6 +828,9 @@ class App(object):
         self.status_label = None
         self.video_label = None
         self.stop_button = None
+        self.count_label = None
+        self.count_cache = None
+        self.cmd_buttons = []
 
         # language bar: always on top, for both screens
         bar = tk.Frame(self.root, padx=10, pady=6)
@@ -713,6 +878,8 @@ class App(object):
             self.render_status()
         if self.closing_since is not None and self.stop_button is not None:
             self.stop_button.config(text=tr("stopping_btn"))
+        if self.count_label is not None:
+            self.render_counting(True)
 
     def render_status(self):
         key, args = self.status
@@ -732,6 +899,9 @@ class App(object):
         self.video_label = None
         self.status_label = None
         self.stop_button = None
+        self.count_label = None
+        self.count_cache = None
+        self.cmd_buttons = []
         self.screen = tk.Frame(self.root, padx=20, pady=10)
         self.screen.pack()
 
@@ -754,14 +924,24 @@ class App(object):
         port_entry.grid(row=4, column=1, sticky="w", padx=8)
         self.L(f, "port_example", fg="#888888").grid(row=5, column=1, sticky="w", padx=8)
 
+        self.L(f, "deck_label", font=("Arial", 11)).grid(row=6, column=0, sticky="e", pady=(8, 4))
+        deck_box = tk.Frame(f)
+        deck_box.grid(row=6, column=1, sticky="w", padx=8, pady=(8, 4))
+        self.deck_var = tk.IntVar(value=DECK_SIZE)
+        for size in (36, 52):
+            rb = tk.Radiobutton(deck_box, text=tr("deck_%d" % size), variable=self.deck_var,
+                                value=size, font=("Arial", 11))
+            rb.pack(side="left", padx=(0, 10))
+            self.texts.append((rb, "deck_%d" % size))
+
         self.error_label = tk.Label(f, text=u"", fg="#cc0000", justify="left", wraplength=400)
-        self.error_label.grid(row=6, column=0, columnspan=2, pady=(10, 4))
+        self.error_label.grid(row=7, column=0, columnspan=2, pady=(10, 4))
         self.error_key = None
 
         self.connect_button = tk.Button(f, text=tr("connect_btn"), font=("Arial", 12, "bold"),
                                         width=18, command=self.on_connect)
         self.texts.append((self.connect_button, "connect_btn"))
-        self.connect_button.grid(row=7, column=0, columnspan=2, pady=(6, 0))
+        self.connect_button.grid(row=8, column=0, columnspan=2, pady=(6, 0))
         self.root.bind("<Return>", lambda event: self.on_connect())
         ip_entry.focus_set()
 
@@ -772,6 +952,7 @@ class App(object):
         if error:
             self.set_error(error)
             return
+        set_deck(self.deck_var.get())                   # 36 or 52 cards, fixed for the game
         self.set_error("connecting", "#333333")
         self.connect_button.config(state="disabled")
 
@@ -806,20 +987,30 @@ class App(object):
         self.clear()
         f = self.screen
         w, h = 320 * VIEW_ZOOM // VIEW_SUB, 240 * VIEW_ZOOM // VIEW_SUB
-        box = tk.Frame(f, width=w, height=h, bg="black")
-        box.pack()
+        top = tk.Frame(f)
+        top.pack()
+        box = tk.Frame(top, width=w, height=h, bg="black")
+        box.pack(side="left")
         box.pack_propagate(False)
         self.video_label = tk.Label(box, bg="black", fg="white", text=tr("video_wait"))
         self.video_label.pack(expand=True, fill="both")
+
+        count_frame = tk.LabelFrame(top, text=tr("count_title"), font=("Arial", 10, "bold"),
+                                    padx=8, pady=4)
+        count_frame.pack(side="left", fill="y", padx=(10, 0))
+        self.texts.append((count_frame, "count_title"))
+        self.count_label = tk.Label(count_frame, text=u"", justify="left", anchor="nw",
+                                    font=("Arial", 10), width=30, wraplength=240)
+        self.count_label.pack(fill="both", expand=True)
 
         pc_frame = tk.LabelFrame(f, text=tr("pc_title"), font=("Arial", 10, "bold"), padx=8, pady=6)
         pc_frame.pack(fill="x", pady=(10, 0))
         self.texts.append((pc_frame, "pc_title"))
         self.cmd_buttons = []
-        for i, command in enumerate(("look", "trump", "attack", "defend", "round")):
-            b = tk.Button(pc_frame, text=tr("n_" + command), width=11, state="disabled",
+        for i, command in enumerate(("look", "trump", "attack", "defend", "round", "taken", "reset")):
+            b = tk.Button(pc_frame, text=tr("n_" + command), width=14, state="disabled",
                           command=lambda c=command: self.on_command(c))
-            b.grid(row=0, column=i, padx=3)
+            b.grid(row=i // 3, column=i % 3, padx=3, pady=2)
             self.texts.append((b, "n_" + command))
             self.cmd_buttons.append(b)
 
@@ -880,6 +1071,7 @@ class App(object):
             self.status_fg = "#006600"
             self.render_status()
         self.update_buttons()
+        self.render_counting()
         # finish
         if game_done.is_set() or (self.closing_since is not None
                                   and time.time() - self.closing_since > 30):
@@ -895,6 +1087,33 @@ class App(object):
         for b in self.cmd_buttons:
             if str(b["state"]) != state:
                 b.config(state=state)
+
+    def render_counting(self, force=False):
+        """Card counter panel: what the robot knows about the cards."""
+        if self.count_label is None:
+            return
+        try:
+            info = counting_info()
+        except RuntimeError:                            # sets changed while reading: next time
+            return
+        trump_text = card_short(info["trump_card"]) if info["trump_card"] else u"-"
+        opp_text = u" ".join(card_short(c) for c in info["opp"]) or u"-"
+        hand_text = u" ".join(card_short(c) for c in info["hand_cards"]) or u"-"
+        lines = [tr("count_deck") % info["deck"],
+                 tr("count_hand") % info["hand"],
+                 tr("count_hand_cards") % hand_text,
+                 tr("count_table") % info["table"],
+                 tr("count_discard") % info["discard"],
+                 tr("count_trump") % trump_text,
+                 tr("count_opp") % opp_text,
+                 tr("count_unseen") % len(info["unseen"])]
+        for suit in ("S", "H", "D", "C"):                # which cards were never seen, by suit
+            ranks = [c[:-1] for c in info["unseen"] if c[-1] == suit]
+            lines.append(SUIT_SYMBOLS[suit] + u"  " + (u" ".join(ranks) or u"-"))
+        text = u"\n".join(lines)
+        if force or text != self.count_cache:
+            self.count_cache = text
+            self.count_label.config(text=text)
 
     def on_command(self, command):
         """A command button was pressed: give the command to the game thread."""
