@@ -9,13 +9,21 @@ import glob
 import json
 import os
 import sys
-
+sys.stdout.reconfigure(errors="replace")
 from ultralytics import YOLO
 
-MODEL_PATH =  "playing-cards.pt"
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+MODEL_PATH = os.path.join(BASE_DIR, "playing-cards.pt")
 PHOTO_DIR = "photos"
-CONF = 0.5                         # minimum confidence 0..1 (lower = finds more, but more mistakes)
-RESULT_IMAGE = "last_result.jpg"    # photo with the detected cards drawn on it
+CONF = 0.5
+OUT_DIR = os.path.join(os.environ.get("APPDATA", BASE_DIR), "DurakNAO")
+if not os.path.isdir(OUT_DIR):
+    os.makedirs(OUT_DIR)
+RESULT_IMAGE = os.path.join(OUT_DIR, "last_result.jpg")   # photo with the detected cards drawn on it
 
 RANKS = {"A": "ace", "J": "jack", "Q": "queen", "K": "king"}
 SUITS = {"C": "clubs", "D": "diamonds", "H": "hearts", "S": "spades"}
@@ -47,6 +55,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     as_json = "--json" in sys.argv          # list ALL cards with positions (for durak)
     photo = args[0] if args else newest_photo()
+    result_path = os.path.splitext(photo)[0] + "_result.jpg"
     print("Photo: " + photo)
 
     model = YOLO(MODEL_PATH)
@@ -63,7 +72,7 @@ def main():
                 best[code] = (conf, xn, yn)
         cards = [{"card": c, "conf": round(v[0], 3), "x": round(v[1], 3), "y": round(v[2], 3)}
                  for c, v in best.items()]
-        result.save(filename=RESULT_IMAGE)
+        result.save(filename=result_path)
         print("JSON: " + json.dumps(cards))     # line read by speka_NAO.py
         return
 
@@ -88,7 +97,7 @@ def main():
         for name, conf in ranked[1:]:
             print("  %s (%.0f%%)" % (pretty(name), conf * 100))
 
-    result.save(filename=RESULT_IMAGE)
+    result.save(filename=result_path)
     print("Saved the marked photo: " + os.path.abspath(RESULT_IMAGE))
     print("ANSWER: " + pretty(best_name))     # line read by speka_NAO.py
 

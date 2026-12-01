@@ -30,6 +30,7 @@ import zlib
 import Tkinter as tk
 from naoqi import ALProxy
 import math
+import sys
 
 # default values shown in the start window (the user can change them there)
 IP = "192.168.253.19"       # check the current robot IP (press the chest button)
@@ -38,7 +39,7 @@ SPEED = 0.5
 
 THROW_IN_TRUMPS = False   
 # photos
-PHOTO_DIR = "visual/photos"
+PHOTO_DIR = os.path.join(os.environ.get("APPDATA", "."), "DurakNAO", "photos")
 PHOTO_RES = 3               # 3 = 1280x960
 PHOTO_CAMERA = 0            # 0 = top camera
 CAMERA_BRIGHTNESS = 35      # darker image against glare (default is 55; None = do not change)
@@ -48,7 +49,15 @@ VIEW_ZOOM = 3
 VIEW_SUB = 2
 
 # card recognition: camera.py runs on Python 3
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    SCRIPT_DIR = os.path.dirname(sys.executable)
+    CARD_CMD = [os.path.join(SCRIPT_DIR, "camera", "camera.exe")]
+else:
+    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+    CARD_CMD = ["py", "-3", os.path.join(SCRIPT_DIR, "camera.py")]
+
+CARD_TIMEOUT = 60
 CARD_SCRIPT = os.path.join(SCRIPT_DIR, "camera.py")
 CARD_PYTHON = ["py", "-3"]
 CARD_TIMEOUT = 60
@@ -500,9 +509,9 @@ def take_photo():
 
 def recognize_all(photo_path):
     """Run camera.py (Python 3). Return {card_code: (x, y)}, x and y are 0..1."""
-    proc = subprocess.Popen(CARD_PYTHON + [CARD_SCRIPT, photo_path, "--json"],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            cwd=SCRIPT_DIR)
+    proc = subprocess.Popen(CARD_CMD + [photo_path, "--json"],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        cwd=SCRIPT_DIR, creationflags=0x08000000)  # без чёрного окна
     start = time.time()
     while proc.poll() is None:
         if stop_flag.is_set():                          # chest button: abort recognition
@@ -521,6 +530,10 @@ def recognize_all(photo_path):
                 code = str(item["card"]).upper()        # NAOqi wants str, not unicode
                 if parse(code):                         # ignores 2..5 and unknown classes
                     found[code] = (item["x"], item["y"])
+            try:
+                os.startfile(os.path.splitext(photo_path)[0] + "_result.jpg")
+            except Exception:
+                pass
             return found
     raise RuntimeError("camera.py gave no JSON line")
 
@@ -983,6 +996,8 @@ class App(object):
             print("Connect failed: " + result.encode("utf-8", "replace"))
 
     # ---------- screen 2: camera, help, stop button ----------
+    if not os.path.isdir(PHOTO_DIR):
+        os.makedirs(PHOTO_DIR)
     def show_main(self):
         self.clear()
         f = self.screen
@@ -1038,6 +1053,8 @@ class App(object):
                                      activeforeground="white", width=22, command=self.on_close)
         self.stop_button.pack()
         self.texts.append((self.stop_button, "stop_btn"))
+        tk.Button(f, text=u"Photos", width=22,
+          command=lambda: os.startfile(os.path.abspath(PHOTO_DIR))).pack(pady=(0, 6))
 
         for target in (stream_loop, game_loop):
             t = threading.Thread(target=target)

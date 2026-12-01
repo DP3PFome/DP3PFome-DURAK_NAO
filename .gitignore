@@ -1,0 +1,6 @@
+build/
+dist/
+release/
+release.zip
+__pycache__/
+*.spec
